@@ -37,12 +37,18 @@ const FIXTURE = value('--fixture');
 // whatever repo it happens to be run from.
 const SIMULATE = Boolean(FIXTURE);
 
+// Node's spawnSync default maxBuffer is 1 MiB. `gh pr diff --patch` for a large pull request runs
+// past that and dies with ENOBUFS, which left the merger unable to read #218 and #221 at all.
+const GH_MAX_BUFFER = 64 * 1024 * 1024;
 const runGh = (args) =>
-  spawnSync('gh', args, { encoding: 'utf8', shell: process.platform === 'win32' });
+  spawnSync('gh', args, { encoding: 'utf8', maxBuffer: GH_MAX_BUFFER, shell: process.platform === 'win32' });
 const gh = (args) => {
   const r = runGh(args);
   if (r.error || r.status !== 0) {
-    throw new Error(`gh ${args.join(' ')} failed:\n${r.error?.message || r.stderr || r.stdout}`);
+    // Keep the reason on the first line: callers report `error.message.split('\n')[0]`, and a
+    // reason pushed onto the second line turned every such failure into a bare "failed:".
+    const reason = String(r.error?.message || r.stderr || r.stdout || '').trim() || `exit status ${r.status}`;
+    throw new Error(`gh ${args.join(' ')} failed: ${reason}`);
   }
   return r.stdout;
 };
@@ -52,7 +58,7 @@ const gh = (args) => {
 // landed, and updating a stale branch. Throwing there would fail the run and skip every remaining
 // pull request over something that is recoverable next tick.
 const ghSoft = (args) => {
-  const r = spawnSync('gh', args, { encoding: 'utf8', shell: process.platform === 'win32' });
+  const r = runGh(args);
   return { ok: r.status === 0, out: (r.stderr || r.stdout || '').trim().split('\n')[0] ?? '' };
 };
 

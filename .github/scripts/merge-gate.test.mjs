@@ -811,6 +811,66 @@ if (baseGateRun.status === 0 && /READY\s+#997\b/.test(baseGateOutput) &&
   failed++;
 }
 
+// A patch over Node's 1 MiB spawnSync default must still be read. Without an explicit maxBuffer the
+// call dies with ENOBUFS, and #218/#221 sat unreadable for weeks while every scheduled run went red.
+// When the diff really cannot be read, the report must name the reason rather than end at "failed:".
+const largeDiffScratch = mkdtempSync(join(tmpdir(), 'merge-gate-large-diff-'));
+const largeDiffBin = join(largeDiffScratch, 'bin');
+mkdirSync(largeDiffBin);
+writeFileSync(join(largeDiffScratch, 'workflow.json'), JSON.stringify(workflowPolicy(3)));
+writeFileSync(
+  join(largeDiffBin, 'gh-mock.mjs'),
+  `const args = process.argv.slice(2);\n` +
+    `const number = Number(args[2]);\n` +
+    `if (args[0] === 'pr' && args[1] === 'view') {\n` +
+    `  console.log(JSON.stringify({ number, title: 'large diff', body: '${ENVELOPE}', isDraft: false, headRefName: 'fix/' + number + '-large-diff', headRefOid: String(number).repeat(14).slice(0, 40), baseRefName: 'main', isCrossRepository: false, headRepository: { nameWithOwner: 'example/repo' }, author: { login: '${TRUSTED_ACTOR}' }, labels: [], mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', reviewDecision: '', statusCheckRollup: [{ name: 'PR gates', workflowName: 'Agent gates', conclusion: 'SUCCESS' }], files: [{ path: 'tests/Large.cs' }] }));\n` +
+    `} else if (args[0] === 'pr' && args[1] === 'checks') {\n` +
+    `  console.log('[{"name":"PR gates"}]');\n` +
+    `} else if (args[0] === 'pr' && args[1] === 'diff' && number === 996) {\n` +
+    `  process.stdout.write('--- /dev/null\\n+++ b/tests/Large.cs\\n' + '+// padding line that pushes the patch past one mebibyte\\n'.repeat(40000));\n` +
+    `} else if (args[0] === 'pr' && args[1] === 'diff' && number === 995) {\n` +
+    `  console.error('HTTP 502: Bad Gateway (https://api.github.com/graphql)');\n` +
+    `  process.exitCode = 1;\n` +
+    `} else if (args[0] === 'repo' && args[1] === 'view') {\n` +
+    `  console.log('{"nameWithOwner":"example/repo","defaultBranchRef":{"name":"main"}}');\n` +
+    `} else {\n` +
+    `  console.error('unexpected gh call: ' + args.join(' '));\n` +
+    `  process.exitCode = 2;\n` +
+    `}\n`
+);
+if (process.platform === 'win32') {
+  writeFileSync(join(largeDiffBin, 'gh.cmd'), `@echo off\r\n"${process.execPath}" "%~dp0\\gh-mock.mjs" %*\r\n`);
+} else {
+  const shim = join(largeDiffBin, 'gh');
+  writeFileSync(shim, `#!/bin/sh\nexec "${process.execPath}" "$(dirname "$0")/gh-mock.mjs" "$@"\n`);
+  chmodSync(shim, 0o755);
+}
+const runLargeDiffGate = (number) => {
+  const result = spawnSync(process.execPath, [gate, '--pr', String(number)], {
+    encoding: 'utf8',
+    cwd: largeDiffScratch,
+    env: { ...process.env, GITHUB_ACTIONS: 'true', PATH: `${largeDiffBin}${delimiter}${process.env.PATH ?? ''}` },
+  });
+  return { status: result.status, output: `${result.stdout}${result.stderr}` };
+};
+const largeDiffRun = runLargeDiffGate(996);
+if (largeDiffRun.status === 0 && /READY\s+#996\b/.test(largeDiffRun.output) &&
+    !/could not read the full diff/.test(largeDiffRun.output) &&
+    !/Merge gate infrastructure failure/.test(largeDiffRun.output)) {
+  console.log('  ok   large diff — a patch over 1 MiB is inspected, not reported unreadable');
+} else {
+  console.log(`  FAIL — a patch over 1 MiB could not be read:\n${largeDiffRun.output}`);
+  failed++;
+}
+const unreadableDiffRun = runLargeDiffGate(995);
+if (unreadableDiffRun.status !== 0 &&
+    /could not read the full diff for #995: gh pr diff 995 --patch failed: HTTP 502: Bad Gateway/.test(unreadableDiffRun.output)) {
+  console.log('  ok   unreadable diff — the infrastructure failure names its underlying reason');
+} else {
+  console.log(`  FAIL — an unreadable diff was reported without its reason:\n${unreadableDiffRun.output}`);
+  failed++;
+}
+
 // Level 1 may add test coverage, but modifying or deleting an existing test can weaken the proof
 // surface. Both diff forms must remain feature-class even though every visible path is tests/**.
 const testMutationScratch = mkdtempSync(join(tmpdir(), 'merge-gate-test-mutations-'));
@@ -883,4 +943,4 @@ if (failed) {
   console.log(`\n${failed} rollup case(s) wrong. merge-gate is the last automated thing before main — do not merge this.\n`);
   process.exit(1);
 }
-console.log(`\nOK — ${cases.length} rollup, ${closeCases.length} linked-issue, ${mergeableCases.length} mergeable, 13 platform-policy, 3 required-context, 3 stale-routing, 1 truncation, 1 simulation, 1 pending-state, 1 protected-base and 1 infrastructure-failure case(s) behave correctly.\n`);
+console.log(`\nOK — ${cases.length} rollup, ${closeCases.length} linked-issue, ${mergeableCases.length} mergeable, 13 platform-policy, 3 required-context, 3 stale-routing, 1 truncation, 1 simulation, 1 pending-state, 1 protected-base, 2 diff-read and 1 infrastructure-failure case(s) behave correctly.\n`);
